@@ -81,6 +81,10 @@ from omnigent.host.git_worktree import (
 from omnigent.host.identity import HostIdentity, load_or_create_host_identity
 from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc, ZygoteUnavailable
 from omnigent.inner import _proc
+from omnigent.native_files_sidecar import (
+    native_files_sidecar_path,
+    read_native_files_sidecar,
+)
 from omnigent.onboarding.harness_auth import (
     adopt_env_credential,
     detect_adoptable_credentials,
@@ -190,6 +194,12 @@ _LOG_TAIL_MAX_LINES = 15
 # steady-state online-poll cadence (daemon_launch.DAEMON_POLL_INTERVAL_S),
 # so a crashed runner is reported within about one client poll.
 _RUNNER_WATCH_INTERVAL_S = 0.5
+
+# How long the host polls for a claude-native runner's watched-files sidecar
+# before giving up silently. Slightly beyond the runner's own resolve window
+# (orchestration._NATIVE_FILES_RESOLVE_DEADLINE_S) so a late/partial write still
+# lands before the host stops looking.
+_NATIVE_FILES_PRINT_DEADLINE_S = 90.0
 
 # Cadence of the orphan-reaper sweep. The host installs itself as a child
 # subreaper (Linux — see :func:`_install_child_subreaper`), so a harness's
@@ -1502,11 +1512,90 @@ class HostProcess:
             f"{session_line}",
             flush=True,
         )
+        # claude-native watches two files the user often wants to tail — the
+        # transcript JSONL and Claude's sessions/<pid>.json — but those paths
+        # are only known inside the runner after Claude boots. The runner writes
+        # them to a sidecar next to its log; poll for it and print in a follow-up
+        # block (see _print_native_files_when_ready).
+        if frame.harness == "claude-native":
+            files_task = asyncio.create_task(
+                self._print_native_files_when_ready(runner_id, log_path, frame.session_id),
+                name=f"native-files-{runner_id}",
+            )
+            self._watcher_tasks.add(files_task)
+            files_task.add_done_callback(self._watcher_tasks.discard)
         return HostLaunchRunnerResultFrame(
             request_id=frame.request_id,
             status="launched",
             runner_id=runner_id,
         )
+
+    async def _print_native_files_when_ready(
+        self,
+        runner_id: str,
+        log_path: Path,
+        session_id: str | None,
+    ) -> None:
+        """Print a claude-native runner's watched-file paths once resolved.
+
+        The runner writes the transcript + status file paths to a sidecar next
+        to its log once Claude boots (see
+        :func:`omnigent.runner.native.orchestration._write_native_files_sidecar_when_ready`).
+        This polls for that sidecar and prints a follow-up block to the host
+        terminal. Best-effort: bounded by a deadline, and stops early once the
+        runner is gone. Never raises — a failure here must not disturb the
+        tunnel receive loop.
+
+        :param runner_id: The runner whose sidecar to watch.
+        :param log_path: The runner's log path (the sidecar sits beside it).
+        :param session_id: The session id, for the printed block. ``None`` from
+            an older server that did not include it.
+        :returns: None.
+        """
+        sidecar = native_files_sidecar_path(log_path)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _NATIVE_FILES_PRINT_DEADLINE_S
+        try:
+            while loop.time() < deadline:
+                data = read_native_files_sidecar(sidecar)
+                if data is not None:
+                    self._print_native_files_block(session_id, data)
+                    return
+                handle = self._runners.get(runner_id)
+                if handle is None or handle.proc.poll() is not None:
+                    # Runner stopped/exited before writing the sidecar; nothing
+                    # more will appear, so stop watching.
+                    return
+                await asyncio.sleep(_RUNNER_WATCH_INTERVAL_S)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — best-effort print; must not disturb the tunnel loop
+            _logger.debug("native-files print watcher failed", exc_info=True)
+
+    def _print_native_files_block(self, session_id: str | None, data: dict[str, object]) -> None:
+        """Print the transcript/status follow-up block for a claude-native runner.
+
+        One atomic, self-identifying print (a distinct ``↳`` glyph, not the
+        ``↑`` of the runner-started block, and the session id) so it reads as a
+        follow-up even when concurrent runners interleave their output. Only
+        the fields the runner resolved are shown; nothing is printed when
+        neither did.
+
+        :param session_id: The session id, or ``None``.
+        :param data: The parsed sidecar object.
+        :returns: None.
+        """
+        lines: list[str] = []
+        transcript = data.get("transcript")
+        status = data.get("status")
+        if isinstance(transcript, str) and transcript:
+            lines.append(f"    transcript: {display_log_path(Path(transcript))}")
+        if isinstance(status, str) and status:
+            lines.append(f"    status: {display_log_path(Path(status))}")
+        if not lines:
+            return
+        session_suffix = f" for session {session_id}" if session_id else ""
+        print(f"  ↳ Claude files{session_suffix}:\n" + "\n".join(lines), flush=True)
 
     def _ensure_zygote_started(self) -> ZygoteManager | None:
         """Start (or reuse) the runner zygote, latching the fallback on failure.

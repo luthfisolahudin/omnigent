@@ -58,6 +58,10 @@ from omnigent.host.frames import (
 )
 from omnigent.host.identity import HostIdentity
 from omnigent.host.runner_zygote import ZygoteUnavailable
+from omnigent.native_files_sidecar import (
+    native_files_sidecar_path,
+    write_native_files_sidecar,
+)
 from omnigent.runner.identity import (
     RUNNER_DELEGATED_AUTH_ENV_VAR,
     RUNNER_ID_ENV_VAR,
@@ -725,6 +729,159 @@ async def test_handle_launch_prints_exact_runner_log_path(
     # The exact file path is printed, home-collapsed to ``~`` for readability.
     assert f"log: ~/.omnigent/logs/runner/{log_files[0].name}" in out
     assert "session: conv_log" in out
+
+    _cleanup_host(host)
+
+
+# Captured before any test patches ``subprocess.Popen`` so the fake below can
+# spawn a real process without recursing into the patched mock.
+_REAL_POPEN = subprocess.Popen
+
+
+def _fake_alive_popen(args: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+    """Spawn a harmless sleep so ``proc.poll()`` reports the runner as alive.
+
+    :param args: Command args (ignored — a real sleep is spawned).
+    :param kwargs: Popen kwargs (ignored).
+    :returns: A real subprocess handle whose ``poll()`` stays ``None``.
+    """
+    return _REAL_POPEN(
+        ["sleep", "10"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _native_files_task(host: HostProcess) -> asyncio.Task[None]:
+    """Return the single native-files print watcher a launch registered."""
+    return next(
+        task for task in host._watcher_tasks if (task.get_name() or "").startswith("native-files-")
+    )
+
+
+async def test_handle_launch_prints_native_files_for_claude_native(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A claude-native launch surfaces the runner's watched-file paths.
+
+    The runner resolves Claude's transcript JSONL and ``sessions/<pid>.json``
+    only after Claude boots, then writes them to a sidecar next to its log. The
+    host polls for that sidecar and prints a follow-up block naming the session,
+    with paths home-collapsed to ``~``.
+    """
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: tmp_path))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / ".omnigent"))
+    host = _make_host_process()
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+
+    frame = HostLaunchRunnerFrame(
+        request_id="req_nf",
+        binding_token="tok_nf",
+        workspace=str(workspace),
+        session_id="conv_nf",
+        harness="claude-native",
+    )
+    with (
+        patch("omnigent.host.connect.harness_is_configured", return_value=True),
+        patch("omnigent.host.connect.subprocess.Popen", side_effect=_fake_alive_popen),
+    ):
+        result = await host._handle_launch(frame)
+    assert result.status == "launched", result.error
+
+    runner_log_dir = tmp_path / ".omnigent" / "logs" / "runner"
+    log_files = list(runner_log_dir.glob("runner-*.log"))
+    assert len(log_files) == 1
+
+    # Stand in for the runner: write the sidecar it would write once Claude
+    # boots, with paths under $HOME so the host collapses them to ``~``.
+    transcript = tmp_path / ".claude" / "projects" / "slug" / "uuid.jsonl"
+    status = tmp_path / ".claude" / "sessions" / "4242.json"
+    write_native_files_sidecar(
+        native_files_sidecar_path(log_files[0]),
+        session_id="conv_nf",
+        transcript=str(transcript),
+        status=str(status),
+    )
+
+    await asyncio.wait_for(_native_files_task(host), timeout=5)
+    out = capsys.readouterr().out
+    assert "↳ Claude files for session conv_nf:" in out
+    assert "transcript: ~/.claude/projects/slug/uuid.jsonl" in out
+    assert "status: ~/.claude/sessions/4242.json" in out
+
+    _cleanup_host(host)
+
+
+async def test_handle_launch_no_native_files_watcher_for_other_harness(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A non-claude-native launch spawns no files watcher and prints no block."""
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: tmp_path))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / ".omnigent"))
+    host = _make_host_process()
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+
+    frame = HostLaunchRunnerFrame(
+        request_id="req_sdk",
+        binding_token="tok_sdk",
+        workspace=str(workspace),
+        session_id="conv_sdk",
+        harness="claude-sdk",
+    )
+    with (
+        patch("omnigent.host.connect.harness_is_configured", return_value=True),
+        patch("omnigent.host.connect.subprocess.Popen", side_effect=_fake_alive_popen),
+    ):
+        result = await host._handle_launch(frame)
+    assert result.status == "launched", result.error
+
+    assert not any(
+        (task.get_name() or "").startswith("native-files-") for task in host._watcher_tasks
+    )
+    out = capsys.readouterr().out
+    assert "↳ Claude files" not in out
+
+    _cleanup_host(host)
+
+
+async def test_native_files_watcher_stops_when_runner_gone(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The watcher exits (no print, no hang) if the runner dies before the sidecar."""
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: tmp_path))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / ".omnigent"))
+    host = _make_host_process()
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+
+    frame = HostLaunchRunnerFrame(
+        request_id="req_gone",
+        binding_token="tok_gone",
+        workspace=str(workspace),
+        session_id="conv_gone",
+        harness="claude-native",
+    )
+    with (
+        patch("omnigent.host.connect.harness_is_configured", return_value=True),
+        patch("omnigent.host.connect.subprocess.Popen", side_effect=_fake_alive_popen),
+    ):
+        result = await host._handle_launch(frame)
+    assert result.status == "launched", result.error
+
+    # Runner stopped before writing a sidecar → nothing more will appear.
+    host._runners.pop(result.runner_id, None)
+
+    await asyncio.wait_for(_native_files_task(host), timeout=5)
+    out = capsys.readouterr().out
+    assert "↳ Claude files" not in out
 
     _cleanup_host(host)
 

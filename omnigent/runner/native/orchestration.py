@@ -156,6 +156,12 @@ def _publish_tmux_target_for_bridge(
 # forwarder on terminal re-create (else both mirror, double-posting items).
 _AUTO_FORWARDER_TASKS: dict[str, asyncio.Task[object]] = {}
 
+# Background tasks that resolve a host-spawned claude-native session's watched
+# file paths (transcript + status file) and write them to the runner-log
+# sidecar the host prints. Keyed by session id like ``_AUTO_FORWARDER_TASKS``,
+# and cancelled alongside the forwarder on teardown / terminal re-create.
+_AUTO_NATIVE_FILES_TASKS: dict[str, asyncio.Task[object]] = {}
+
 # Bound how long terminal (re)creation waits for a cancelled forwarder.
 _AUTO_FORWARDER_CANCEL_TIMEOUT_S = 10.0
 
@@ -182,6 +188,14 @@ async def _cancel_auto_forwarder_task(session_id: str) -> None:
     :param session_id: Session/conversation id, e.g. ``"conv_abc123"``.
     :returns: None.
     """
+    # The native-files sidecar writer is scoped to the same session/terminal, so
+    # cancel it here too — this is the single choke point every teardown and
+    # ``/clear`` re-create site already calls. Best-effort: it writes nothing on
+    # cancellation, so it never needs to be awaited.
+    native_files_task = _AUTO_NATIVE_FILES_TASKS.pop(session_id, None)
+    if native_files_task is not None and not native_files_task.done():
+        native_files_task.cancel()
+
     task = _AUTO_FORWARDER_TASKS.pop(session_id, None)
     if task is None or task.done():
         return
@@ -304,6 +318,134 @@ def _register_auto_forwarder_task(session_id: str, task: asyncio.Task[object]) -
             )
 
     task.add_done_callback(_evict)
+
+
+def _register_auto_native_files_task(session_id: str, task: asyncio.Task[object]) -> None:
+    """
+    Register a session's native-files sidecar-writer task.
+
+    Keeps a strong reference so the task isn't garbage-collected mid-run, and
+    cancels any incumbent so a session never runs two writers at once (a
+    concurrent create that slipped past :func:`_cancel_auto_forwarder_task`).
+
+    :param session_id: Session/conversation id, e.g. ``"conv_abc123"``.
+    :param task: Freshly created sidecar-writer task for this session.
+    :returns: None.
+    """
+    incumbent = _AUTO_NATIVE_FILES_TASKS.get(session_id)
+    if incumbent is not None and incumbent is not task:
+        incumbent.cancel()
+    _AUTO_NATIVE_FILES_TASKS[session_id] = task
+
+    def _evict(done_task: asyncio.Task[object]) -> None:
+        """Drop the registry entry unless a successor already replaced it."""
+        if _AUTO_NATIVE_FILES_TASKS.get(session_id) is done_task:
+            del _AUTO_NATIVE_FILES_TASKS[session_id]
+
+    task.add_done_callback(_evict)
+
+
+# Poll cadence + how long the runner keeps trying to resolve a claude-native
+# session's watched files before writing whatever it has (or nothing). The
+# transcript path lands once Claude's SessionStart hook fires (a few seconds),
+# so a bounded window covers a booting CLI without spinning forever.
+_NATIVE_FILES_POLL_INTERVAL_S = 0.75
+_NATIVE_FILES_RESOLVE_DEADLINE_S = 60.0
+
+
+def _claude_pane_pid(resource_registry: SessionResourceRegistry, session_id: str) -> int | None:
+    """Return the claude terminal's pane pid, or ``None`` — best effort.
+
+    On the omnigent launch path tmux ``exec``s ``claude`` as the pane process,
+    so this pid names Claude's ``sessions/<pid>.json``. Only an optimization:
+    :func:`resolve_status_file` also scans by Claude session id, so ``None``
+    (tmux not ready yet, or any probe failure) still resolves once the id is
+    known.
+
+    :param resource_registry: Session resource registry.
+    :param session_id: Session/conversation id, e.g. ``"conv_abc123"``.
+    :returns: The pane pid, or ``None``.
+    """
+    try:
+        terminal_registry = resource_registry.terminal_registry
+        if terminal_registry is None:
+            return None
+        for entry in terminal_registry.list_for_conversation(session_id):
+            if entry.terminal_name == "claude" and entry.session_key == "main":
+                return entry.instance.pane_pid_sync()
+    except Exception:  # noqa: BLE001 — best-effort probe; the scan fallback covers None
+        _logger.debug("claude-native: pane pid probe failed", exc_info=True)
+    return None
+
+
+async def _write_native_files_sidecar_when_ready(
+    session_id: str,
+    bridge_dir: Path,
+    resource_registry: SessionResourceRegistry,
+) -> None:
+    """Resolve the session's watched files and write the host's sidecar.
+
+    Polls until both Claude's transcript JSONL and its ``sessions/<pid>.json``
+    status file resolve (or the deadline lapses), then writes their paths to
+    the sidecar next to the runner log so the host can print them. Cancelled on
+    teardown / terminal re-create via :func:`_cancel_auto_forwarder_task`.
+
+    :param session_id: Session/conversation id, e.g. ``"conv_abc123"``.
+    :param bridge_dir: Native Claude bridge directory.
+    :param resource_registry: Session resource registry (for the pane pid).
+    :returns: None.
+    """
+    from omnigent.claude_native_bridge import read_claude_session_id, read_transcript_path
+    from omnigent.claude_native_status_file import resolve_status_file
+    from omnigent.native_files_sidecar import (
+        native_files_sidecar_path,
+        write_native_files_sidecar,
+    )
+    from omnigent.process_logging import PROCESS_LOG_FILE_ENV_VAR
+
+    raw_log_path = os.environ.get(PROCESS_LOG_FILE_ENV_VAR)
+    if not raw_log_path:
+        # No host-owned runner log to pair the sidecar with (e.g. an
+        # in-process runner); nothing for the host to poll.
+        return
+    sidecar = native_files_sidecar_path(Path(raw_log_path))
+
+    deadline = time.monotonic() + _NATIVE_FILES_RESOLVE_DEADLINE_S
+    transcript: Path | None = None
+    status: Path | None = None
+    try:
+        while True:
+            if transcript is None:
+                transcript = read_transcript_path(bridge_dir)
+            if status is None:
+                status = resolve_status_file(
+                    pane_pid=_claude_pane_pid(resource_registry, session_id),
+                    expected_session_id=read_claude_session_id(bridge_dir),
+                )
+            if transcript is not None and status is not None:
+                break
+            if time.monotonic() >= deadline:
+                if transcript is None and status is None:
+                    # Neither ever resolved; leave no sidecar so the host
+                    # simply prints nothing rather than an empty block.
+                    return
+                break
+            await asyncio.sleep(_NATIVE_FILES_POLL_INTERVAL_S)
+        write_native_files_sidecar(
+            sidecar,
+            session_id=session_id,
+            transcript=str(transcript) if transcript is not None else None,
+            status=str(status) if status is not None else None,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001 — best-effort diagnostic; never break teardown
+        _logger.warning(
+            "claude-native: failed to write watched-files sidecar; session=%s",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
 
 
 # Background tasks that re-pop a still-pending cost-budget approval on a
@@ -6861,6 +7003,14 @@ async def _auto_create_claude_terminal(
         name=f"claude-forwarder-{session_id}",
     )
     _register_auto_forwarder_task(session_id, _forwarder_task)
+    # Resolve the transcript + status file paths once Claude boots and write
+    # them to the runner-log sidecar the host prints. Host-spawned only (this
+    # function is that path), so no CLI surfaces these otherwise.
+    _native_files_task = asyncio.create_task(
+        _write_native_files_sidecar_when_ready(session_id, bridge_dir, resource_registry),
+        name=f"claude-native-files-{session_id}",
+    )
+    _register_auto_native_files_task(session_id, _native_files_task)
     _logger.info(
         "Auto-created claude terminal + forwarder for session %s; "
         "forwarder_task=%s elapsed_ms=%.0f",
