@@ -1007,6 +1007,56 @@ class _RecordingTurnContext:
         self.emitted.append(event)
 
 
+async def test_ask_user_question_elicitation_preserves_schema_and_content() -> None:
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.server.schemas import ElicitationResult
+
+    class _ElicitingContext(_RecordingTurnContext):
+        def __init__(self) -> None:
+            super().__init__()
+            self.params = None
+
+        async def elicit(self, _elicitation_id: str, params: Any) -> ElicitationResult:
+            self.params = params
+            return ElicitationResult(
+                action="accept",
+                content={"Environment": "Staging", "Notes": "exact user text"},
+            )
+
+    adapter = ExecutorAdapter(executor_factory=lambda: _StubExecutor())
+    ctx = _ElicitingContext()
+    adapter._current_ctx = ctx  # type: ignore[assignment]
+
+    result = await adapter._stable_elicitation_handler(
+        "AskUserQuestion",
+        {
+            "questions": [
+                {
+                    "header": "Target",
+                    "question": "Environment",
+                    "options": [{"label": "Staging"}, {"label": "Production"}],
+                    "multiSelect": False,
+                },
+                {"question": "Features", "options": [{"label": "A"}], "multiSelect": True},
+                {"question": "Notes", "options": []},
+            ]
+        },
+    )
+
+    assert result.content == {"Environment": "Staging", "Notes": "exact user text"}
+    assert ctx.params is not None
+    schema = ctx.params.requestedSchema
+    assert schema["properties"]["Environment"]["enum"] == ["Staging", "Production"]
+    assert schema["properties"]["Features"] == {
+        "title": "Features",
+        "description": "Features",
+        "type": "array",
+        "items": {"type": "string", "enum": ["A"]},
+    }
+    assert schema["properties"]["Notes"]["type"] == "string"
+    assert ctx.params.ask_user_question["questions"][0]["question"] == "Environment"
+
+
 def test_translate_event_mcp_tool_call_request_emits_observed_with_bare_name() -> None:
     """
     A ``ToolCallRequest`` carrying an MCP-prefixed name emits

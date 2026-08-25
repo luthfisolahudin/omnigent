@@ -528,7 +528,7 @@ class ExecutorAdapter(HarnessApp):
         self,
         tool_name: str,
         tool_input: dict[str, Any],
-    ) -> bool:
+    ) -> Any:
         """Stable bridge for tool-permission elicitation (``can_use_tool``).
 
         Reads ``_current_ctx`` at call time; denies by default when no turn is active.
@@ -554,6 +554,63 @@ class ExecutorAdapter(HarnessApp):
 
         label = self._harness_label
         policy_name = f"{label.lower()}_sdk_permission"
+        if tool_name == "AskUserQuestion":
+            questions = tool_input.get("questions")
+            properties: dict[str, Any] = {}
+            required: list[str] = []
+            if isinstance(questions, list):
+                for question in questions:
+                    if not isinstance(question, dict):
+                        continue
+                    prompt = question.get("question")
+                    if not isinstance(prompt, str) or not prompt:
+                        continue
+                    options = question.get("options")
+                    multiple = question.get("multiSelect") is True
+                    prop: dict[str, Any] = {
+                        "title": question.get("header") or prompt,
+                        "description": prompt,
+                    }
+                    labels = [
+                        option.get("label")
+                        for option in options
+                        if isinstance(option, dict)
+                        and isinstance(option.get("label"), str)
+                        and option.get("label")
+                    ] if isinstance(options, list) else []
+                    if labels:
+                        if multiple:
+                            prop.update(
+                                {
+                                    "type": "array",
+                                    "items": {"type": "string", "enum": labels},
+                                }
+                            )
+                        else:
+                            prop.update({"type": "string", "enum": labels})
+                    else:
+                        prop["type"] = "string"
+                    properties[prompt] = prop
+                    required.append(prompt)
+            requested_schema: dict[str, Any] = {
+                "type": "object",
+                "properties": properties,
+                "required": required,
+            }
+            params = ElicitationRequestParams(
+                mode="form",
+                message="Claude has questions",
+                requestedSchema=requested_schema,
+                url=None,
+                phase="user_input",
+                policy_name="claude_sdk_ask_user_question",
+                content_preview=preview,
+                ask_user_question=(
+                    {"questions": questions} if isinstance(questions, list) else None
+                ),
+            )
+            return await ctx.elicit(elicitation_id, params)
+
         params = ElicitationRequestParams(
             mode="form",
             message=f"{label} wants to use **{tool_name}**",

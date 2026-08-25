@@ -124,8 +124,10 @@ ToolExecutor: TypeAlias = Callable[[str, ToolArgs], Awaitable[ToolResult]]
 # so the adapter does not import ``claude_agent_sdk`` types.
 ElicitationHandler: TypeAlias = Callable[
     [str, ToolArgs],
-    Awaitable[bool],
+    Awaitable[Any],  # type: ignore[explicit-any]
 ]
+
+_ASK_USER_QUESTION_TOOL = "AskUserQuestion"
 
 # Opaque SDK artifacts whose concrete shape we don't touch directly:
 # - ``SdkMcpTool``: returned by ``sdk.tool(...)`` decorator and passed back
@@ -2218,6 +2220,31 @@ class ClaudeSDKExecutor(Executor):
         """
         from claude_agent_sdk import PermissionResultAllow
 
+        # AskUserQuestion is an input request, not an executable operation. It
+        # must remain interactive even in bypassPermissions mode. The SDK does
+        # not expose a supported way to park and later resume a PreToolUse hook;
+        # can_use_tool does support replacing the builtin's input before the
+        # same invocation continues, so return the submitted answers there.
+        if tool_name == _ASK_USER_QUESTION_TOOL:
+            from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny
+
+            if self._elicitation_handler is None:
+                return PermissionResultDeny(message="No user-input elicitation handler available")
+            result = await self._elicitation_handler(tool_name, tool_input)
+            action = getattr(result, "action", None)
+            if action != "accept":
+                return PermissionResultDeny(
+                    message=(
+                        "User cancelled the question"
+                        if action == "cancel"
+                        else "User declined to answer the question"
+                    )
+                )
+            content = getattr(result, "content", None)
+            if not isinstance(content, dict):
+                return PermissionResultDeny(message="User submitted no answers")
+            return PermissionResultAllow(updated_input={**tool_input, "answers": content})
+
         policy_result = await self._evaluate_tool_call_policy(tool_name, tool_input)
         if policy_result is not None:
             # Hard DENY from policy — block before execution.
@@ -2377,7 +2404,7 @@ class ClaudeSDKExecutor(Executor):
         # MCP tools (declared via ``os_env`` in the spec), not the
         # SDK's native Bash/Read/Edit/Write. Keep Skill and ToolSearch in
         # the base set so MCP definitions can be discovered on demand.
-        base_tools: list[str] = ["Skill", "ToolSearch"]
+        base_tools: list[str] = ["Skill", "ToolSearch", _ASK_USER_QUESTION_TOOL]
         # Translate the spec's host-skill filter into the SDK
         # options. Falls back to ``"all"`` semantics when the
         # field is malformed (the parser already validates, so

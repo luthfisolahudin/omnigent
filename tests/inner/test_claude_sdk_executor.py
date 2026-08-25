@@ -4125,6 +4125,51 @@ class TestToolCallPolicyGate(unittest.TestCase):
 
         _run(_t())
 
+    def test_ask_user_question_round_trips_answers_in_same_call(self):
+        from claude_agent_sdk import PermissionResultAllow
+
+        from omnigent.server.schemas import ElicitationResult
+
+        async def _t():
+            executor = self._make_executor(permission_mode="bypassPermissions")
+            answers = {"Deploy where?": "Staging", "Notes": "keep this exact"}
+            executor._elicitation_handler = AsyncMock(
+                return_value=ElicitationResult(action="accept", content=answers)
+            )
+            tool_input = {
+                "questions": [
+                    {"question": "Deploy where?", "options": [{"label": "Staging"}]},
+                    {"question": "Notes", "options": []},
+                ]
+            }
+
+            result = await executor._can_use_tool_gate(
+                "AskUserQuestion", tool_input, self._perm_ctx()
+            )
+
+            self.assertIsInstance(result, PermissionResultAllow)
+            self.assertEqual(result.updated_input, {**tool_input, "answers": answers})
+
+        _run(_t())
+
+    def test_ask_user_question_decline_and_cancel_are_denied(self):
+        from claude_agent_sdk import PermissionResultDeny
+
+        from omnigent.server.schemas import ElicitationResult
+
+        async def _t():
+            executor = self._make_executor(permission_mode="bypassPermissions")
+            for action in ("decline", "cancel"):
+                executor._elicitation_handler = AsyncMock(
+                    return_value=ElicitationResult(action=action)
+                )
+                result = await executor._can_use_tool_gate(
+                    "AskUserQuestion", {"questions": []}, self._perm_ctx()
+                )
+                self.assertIsInstance(result, PermissionResultDeny)
+
+        _run(_t())
+
     def test_deny_verdict_blocks_execution(self):
         """A DENY verdict returns PermissionResultDeny carrying the
         policy's reason and never reaches the elicitation handler."""
@@ -4378,6 +4423,32 @@ class TestToolCallPolicyGate(unittest.TestCase):
             # Bound-method identity differs per access; compare equality.
             self.assertEqual(captured["can_use_tool"], executor._can_use_tool_gate)
             self.assertIsNotNone(captured["can_use_tool"])
+
+        _run(_t())
+
+    def test_ask_user_question_is_in_sdk_base_tools(self):
+        from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
+        async def _t():
+            executor = ClaudeSDKExecutor(permission_mode="bypassPermissions")
+            captured = {}
+
+            async def fake_get_or_create_client(sdk, *, session_key, options, model):
+                captured["tools"] = options.tools
+                raise RuntimeError("stop after options build")
+
+            with patch.object(
+                executor,
+                "_get_or_create_client",
+                side_effect=fake_get_or_create_client,
+            ):
+                with self.assertRaises(RuntimeError):
+                    async for _ in executor.run_turn(
+                        [{"role": "user", "content": "hi"}], [], ""
+                    ):
+                        pass
+
+            self.assertIn("AskUserQuestion", captured["tools"])
 
         _run(_t())
 
